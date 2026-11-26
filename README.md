@@ -57,15 +57,16 @@ The server and dashboard are the same Python process. Windows and Android agents
 
 ## Install on Windows
 
-1. Download `DeviceWatch-Windows.zip` from the [latest release](https://github.com/pirateboxstudio/venusflytrapAI/releases/latest) and extract it.
-2. Install Python 3.9 or newer from python.org, including the **Python launcher** and **Add python.exe to PATH**.
-3. Double-click **Install Device Watch.cmd**. It installs to `%LOCALAPPDATA%\DeviceWatch` without administrator rights and preserves `token.txt` and `watch.sqlite3` on reinstall.
-4. Start **Start Device Watch.cmd**. It opens the dashboard and prints the token. Enter that token in the browser.
-5. Start **Start Device Watch Agent.cmd**. Keep both console windows open. The first 20 observations build the baseline; the dashboard shows `Learning baseline` until then.
+Download **DeviceWatch-Setup-0.3.1.exe** from the [latest release](https://github.com/pirateboxstudio/venusflytrapAI/releases/latest) and run it. The installer is per-user, needs no administrator rights, and bundles a private Python 3.11 runtime, so Python does **not** need to be installed separately. It installs to `%LOCALAPPDATA%\DeviceWatch`, adds Start-menu shortcuts, optionally adds a desktop shortcut, and preserves `token.txt`, `watch.sqlite3` and `evidence` on upgrade. The bundled Android APK is copied into the install folder for transfer to a phone.
 
-For sign-in failure monitoring the agent must run elevated; right-click **Start Device Watch Agent.cmd** and choose **Run as administrator**. Without elevation it still monitors processes, connections, autostarts and Defender history, and reports that the Security log is unavailable.
+1. Run the installer and leave **Start Device Watch dashboard** checked on the final page, or open **Device Watch** from the Start menu.
+2. The console prints the dashboard token; enter it in the browser.
+3. Open **Start monitoring agent** from the Start menu and keep the console window open. The first 20 observations build the baseline; the dashboard shows `Learning baseline` until then.
+4. For sign-in failure monitoring and firewall actions, right-click the agent shortcut and choose **Run as administrator**.
 
-To start the agent automatically at sign-in, right-click **Install Agent Autostart.cmd** and choose **Run as administrator**. Remove it with **Remove Agent Autostart.cmd**.
+To start the agent automatically at sign-in with elevated rights, right-click **Install agent autostart (admin)** in the Device Watch Start-menu folder and choose **Run as administrator**. The installer also offers an optional non-elevated startup shortcut, which monitors processes, connections, autostarts and Defender history but cannot read the Security log or change Windows Firewall.
+
+The installer is not code-signed, so Windows SmartScreen may show “Unknown publisher”; choose **More info → Run anyway** only if you downloaded it from this repository. The portable **DeviceWatch-Windows.zip** remains available as an alternative; it requires Python 3.9+ with the Python launcher.
 
 ## Android agent
 
@@ -134,6 +135,16 @@ The test suite covers 30 backend tests: detection rules, Android install/accessi
 ### Android build
 
 See [`android/README.md`](android/README.md). The included `android/build-apk.sh` builds and signs the APK with the Android SDK and JDK, without Gradle. A standard Gradle project is also included for Android Studio.
+
+### Windows installer build
+
+The EXE installer is built with NSIS from `installer/windows/DeviceWatch.nsi`:
+
+```bash
+./installer/windows/build-installer.sh
+```
+
+It downloads the Python 3.11 embeddable runtime if needed, stages the server, agents, web UI, launchers and APK, converts batch files to CRLF, and writes `dist/DeviceWatch-Setup-<version>.exe`. Requirements: `makensis` (NSIS 3), `curl`, `unzip`, and `zip`. The generated installer is unsigned.
 
 ## Legal and ethical use
 

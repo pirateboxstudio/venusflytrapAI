@@ -6,3 +6,4 @@ __pycache__/
 agent-queue.jsonl
 evidence/
 .toolchain/
+installer/windows/build/

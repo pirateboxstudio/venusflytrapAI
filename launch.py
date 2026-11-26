@@ -1,8 +1,12 @@
 """Start the local server using the installation's persistent token."""
 import os
 from pathlib import Path
+import sys
 import threading
 import webbrowser
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 import server
 
 

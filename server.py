@@ -10,11 +10,13 @@ import json
 import os
 import secrets
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import detection
 
 ROOT = Path(__file__).resolve().parent
