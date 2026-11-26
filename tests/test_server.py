@@ -75,7 +75,8 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request('GET', '/api/alerts')[0], 401)
         self.assertEqual(self.request('GET', '/api/devices', token=AGENT)[0], 401)
         self.assertEqual(self.ingest('PC', token=DASHBOARD)[0], 401)
-        self.assertEqual(self.request('GET', '/')[0], 200)
+        for static_path in ('/', '/manifest.webmanifest', '/sw.js', '/icon.svg'):
+            self.assertEqual(self.request('GET', static_path)[0], 200, static_path)
         self.assertEqual(self.request('GET', '/server.py', token=DASHBOARD)[0], 404)
         self.assertEqual(self.request('POST', '/api/agent/observations', {'device': 'x'}, AGENT)[0], 400)
 

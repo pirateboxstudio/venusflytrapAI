@@ -279,3 +279,11 @@ if (token) {
   $('login').hidden = false;
 }
 
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {
+      /* Offline shell is optional; the dashboard still works without it. */
+    });
+  });
+}
+

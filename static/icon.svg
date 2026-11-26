@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Device Watch shield">
+  <rect width="512" height="512" rx="96" fill="#172033"/>
+  <path d="M256 72 408 132v116c0 92-62 160-152 196-90-36-152-104-152-196V132Z" fill="#2f6fae"/>
+  <path d="M256 108 374 154v94c0 73-48 128-118 160-70-32-118-87-118-160v-94Z" fill="#f3f7fc"/>
+  <ellipse cx="256" cy="250" rx="104" ry="62" fill="#172033"/>
+  <circle cx="256" cy="250" r="42" fill="#59c08c"/>
+  <circle cx="256" cy="250" r="16" fill="#172033"/>
+</svg>

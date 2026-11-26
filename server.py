@@ -251,6 +251,9 @@ class Handler(BaseHTTPRequestHandler):
             '/': ('index.html', 'text/html; charset=utf-8'),
             '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
             '/style.css': ('style.css', 'text/css; charset=utf-8'),
+            '/manifest.webmanifest': ('manifest.webmanifest', 'application/manifest+json'),
+            '/sw.js': ('sw.js', 'text/javascript; charset=utf-8'),
+            '/icon.svg': ('icon.svg', 'image/svg+xml'),
         }
         if path in static:
             filename, mime = static[path]

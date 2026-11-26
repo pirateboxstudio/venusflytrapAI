@@ -20,7 +20,7 @@ def install(destination):
         shutil.copy2(SOURCE / name, destination / name)
     for name in ('agent.py', 'collect.ps1'):
         shutil.copy2(SOURCE / 'agent' / name, destination / 'agent' / name)
-    for name in ('index.html', 'app.js', 'style.css'):
+    for name in ('index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'sw.js', 'icon.svg'):
         shutil.copy2(SOURCE / 'static' / name, destination / 'static' / name)
     token_path = destination / 'token.txt'
     try:

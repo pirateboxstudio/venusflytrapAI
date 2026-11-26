@@ -34,7 +34,8 @@ class InstallerTest(unittest.TestCase):
                 self.assertTrue((dest / name).exists(), name)
             for name in ('agent.py', 'collect.ps1'):
                 self.assertTrue((dest / 'agent' / name).exists(), name)
-            self.assertTrue((dest / 'static' / 'app.js').exists())
+            for name in ('app.js', 'style.css', 'manifest.webmanifest', 'sw.js', 'icon.svg'):
+                self.assertTrue((dest / 'static' / name).exists(), name)
             token = (dest / 'token.txt').read_text().strip()
             self.assertGreaterEqual(len(token), 32)
 

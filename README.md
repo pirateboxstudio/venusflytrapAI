@@ -63,7 +63,7 @@ To start the agent automatically at sign-in, right-click **Install Agent Autosta
 
 The server speaks plain HTTP and binds to `127.0.0.1` by default. To use Android, put the server behind a properly configured HTTPS reverse proxy with authentication, or reach it through a VPN such as WireGuard or Tailscale. Open the HTTPS address in Chrome and enter the token. Do **not** expose the raw HTTP port to the internet; the token would travel in clear text.
 
-No Android app is included. The dashboard is responsive and can be installed to the home screen from Chrome's menu.
+No native Android app is included. The dashboard is an installable PWA: open the HTTPS address in Chrome, use the menu, and choose **Install app** (or **Add to Home screen**). It loads from the server and caches only the interface shell; alerts require the dashboard to be open, and there are no push notifications. Keep the Windows agent and server running for continuous monitoring.
 
 ## Dashboard and response actions
 
