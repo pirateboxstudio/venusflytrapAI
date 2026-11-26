@@ -79,9 +79,20 @@ final class CommandExecutor {
         }
         int bounded = Math.max(5, Math.min(minutes, 120));
         IsolationVpnService.start(context, bounded);
-        return new JSONObject().put("isolation", true).put("minutes", bounded)
-                .put("note", "Other apps' network traffic is blocked; Device Watch keeps its own connection. Restores automatically.")
-                .put("status", "isolation_requested");
+        for (int attempt = 0; attempt < 10; attempt++) {
+            if (IsolationVpnService.isRunning(context)) {
+                return new JSONObject().put("isolation", true).put("minutes", bounded)
+                        .put("note", "Other apps' network traffic is blocked; Device Watch keeps its own connection. Restores automatically.")
+                        .put("status", "isolation_active");
+            }
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        throw new IllegalStateException("Isolation did not start. Check VPN permission and whether another VPN is active.");
     }
 
     private JSONObject lock() throws Exception {
