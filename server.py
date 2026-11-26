@@ -1,35 +1,217 @@
-"""Minimal authenticated incident dashboard. Run behind HTTPS for remote access."""
+"""Device Watch monitoring server and dashboard API.
+
+The server stores observations, learns per-device baselines, scores anomalies,
+deduplicates alerts, and queues containment commands for the endpoint agent.
+It is not a sandbox and does not make an endpoint tamper-proof.
+"""
 import hmac
+import ipaddress
 import json
 import os
 import secrets
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+
+import detection
 
 ROOT = Path(__file__).resolve().parent
-DB = os.environ.get('WATCH_DB', str(ROOT / 'incidents.sqlite3'))
+DB = os.environ.get('WATCH_DB', str(ROOT / 'watch.sqlite3'))
 TOKEN = os.environ.get('WATCH_TOKEN', '')
-MAX_BODY = 16384
+AGENT_TOKEN = os.environ.get('WATCH_AGENT_TOKEN', '') or TOKEN
+MAX_BODY = 4 * 1024 * 1024
+OFFLINE_AFTER = timedelta(seconds=120)
+ACTIONS = {'block_ip', 'unblock_ip', 'kill_process', 'quarantine_file', 'collect_forensics'}
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def now_iso():
+    return utcnow().isoformat()
+
+
+def connect():
+    db = sqlite3.connect(DB, timeout=20)
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA busy_timeout=20000')
+    db.execute('PRAGMA journal_mode=WAL')
+    return db
 
 
 def init_db():
-    with sqlite3.connect(DB) as db:
-        db.execute('CREATE TABLE IF NOT EXISTS incidents (id TEXT PRIMARY KEY, created TEXT NOT NULL, device TEXT NOT NULL, category TEXT NOT NULL, details TEXT NOT NULL)')
+    with connect() as db:
+        db.executescript('''
+        CREATE TABLE IF NOT EXISTS devices (
+            device TEXT PRIMARY KEY, hostname TEXT, os TEXT, first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL, observations INTEGER NOT NULL DEFAULT 0,
+            anomaly INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS observations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, device TEXT NOT NULL,
+            ts TEXT NOT NULL, data TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS observations_device ON observations(device, id DESC);
+        CREATE TABLE IF NOT EXISTS alerts (
+            id TEXT PRIMARY KEY, device TEXT NOT NULL, created TEXT NOT NULL,
+            last_seen TEXT NOT NULL, signature TEXT NOT NULL, kind TEXT NOT NULL,
+            title TEXT NOT NULL, severity TEXT NOT NULL, score INTEGER NOT NULL,
+            details TEXT NOT NULL, evidence TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open', count INTEGER NOT NULL DEFAULT 1);
+        CREATE INDEX IF NOT EXISTS alerts_signature ON alerts(device, signature, status);
+        CREATE TABLE IF NOT EXISTS baseline (
+            device TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0, first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL, PRIMARY KEY (device, kind, key));
+        CREATE TABLE IF NOT EXISTS allowlist (
+            device TEXT NOT NULL, signature TEXT NOT NULL, created TEXT NOT NULL,
+            PRIMARY KEY (device, signature));
+        CREATE TABLE IF NOT EXISTS commands (
+            id TEXT PRIMARY KEY, device TEXT NOT NULL, action TEXT NOT NULL,
+            params TEXT NOT NULL, created TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+            dispatched TEXT, completed TEXT, result TEXT);
+        CREATE INDEX IF NOT EXISTS commands_pending ON commands(device, status);
+        ''')
 
 
-def guidance(category):
+def bearer(header):
+    if not header or not header.startswith('Bearer '):
+        return ''
+    return header[7:].strip()
+
+
+def check(token, expected):
+    return bool(expected) and hmac.compare_digest(token.encode(), expected.encode())
+
+
+def valid_ip(value):
+    try:
+        address = ipaddress.ip_address(str(value))
+    except ValueError:
+        return None
+    if address.is_loopback or address.is_multicast or address.is_unspecified:
+        return None
+    return str(address)
+
+
+def validate_command(action, params):
+    if action not in ACTIONS:
+        raise ValueError('Unsupported action')
+    if not isinstance(params, dict):
+        raise ValueError('params must be an object')
+    if action in ('block_ip', 'unblock_ip'):
+        address = valid_ip(params.get('ip'))
+        if not address:
+            raise ValueError('A valid, non-loopback IP address is required')
+        minutes = params.get('minutes', 60)
+        if not isinstance(minutes, int) or not 5 <= minutes <= 1440:
+            raise ValueError('minutes must be between 5 and 1440')
+        return {'ip': address, 'minutes': minutes}
+    if action == 'kill_process':
+        pid = params.get('pid')
+        if not isinstance(pid, int) or pid <= 4:
+            raise ValueError('A non-protected numeric PID is required')
+        name = params.get('name')
+        if name is not None and (not isinstance(name, str) or len(name) > 260):
+            raise ValueError('Invalid process name')
+        return {'pid': pid, 'name': name or ''}
+    if action == 'quarantine_file':
+        path = params.get('path')
+        if not isinstance(path, str) or not 1 <= len(path) <= 1000:
+            raise ValueError('A file path is required')
+        return {'path': path}
+    return {}
+
+
+def analyse(device, observation, agent_version):
+    if not isinstance(observation, dict):
+        raise ValueError('observation must be an object')
+    stamp = now_iso()
+    with connect() as db:
+        device_row = db.execute('SELECT observations FROM devices WHERE device=?', (device,)).fetchone()
+        seen = device_row['observations'] if device_row else 0
+        counts = {(row['kind'], row['key']): row['count'] for row in
+                  db.execute('SELECT kind, key, count FROM baseline WHERE device=?', (device,))}
+        allow = {row['signature'] for row in
+                 db.execute('SELECT signature FROM allowlist WHERE device=?', (device,))}
+        findings, anomaly = detection.analyze(observation, counts, seen, allow)
+        cutoff = (utcnow() - timedelta(hours=1)).isoformat()
+        reported = []
+        for finding in findings:
+            existing = db.execute(
+                'SELECT id FROM alerts WHERE device=? AND signature=? AND status!=\'resolved\' '
+                'AND last_seen>=? ORDER BY last_seen DESC LIMIT 1',
+                (device, finding.signature, cutoff),
+            ).fetchone()
+            if existing:
+                db.execute(
+                    'UPDATE alerts SET last_seen=?, count=count+1, severity=?, score=?, details=?, evidence=? WHERE id=?',
+                    (stamp, finding.severity, finding.score, finding.details,
+                     json.dumps(finding.evidence), existing['id']),
+                )
+                alert_id = existing['id']
+            else:
+                alert_id = secrets.token_hex(12)
+                db.execute(
+                    'INSERT INTO alerts (id, device, created, last_seen, signature, kind, title, '
+                    'severity, score, details, evidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (alert_id, device, stamp, stamp, finding.signature, finding.kind, finding.title,
+                     finding.severity, finding.score, finding.details, json.dumps(finding.evidence)),
+                )
+            reported.append({'id': alert_id, 'title': finding.title, 'severity': finding.severity})
+        for kind, key in detection.identities(observation):
+            db.execute(
+                'INSERT INTO baseline (device, kind, key, count, first_seen, last_seen) VALUES (?, ?, ?, 1, ?, ?) '
+                'ON CONFLICT(device, kind, key) DO UPDATE SET count=MIN(count+1, 1000000), '
+                'last_seen=excluded.last_seen',
+                (device, kind, key, stamp, stamp),
+            )
+        hostname = str(observation.get('hostname') or device)[:200]
+        os_name = str(observation.get('os') or '')[:200]
+        db.execute(
+            'INSERT INTO devices (device, hostname, os, first_seen, last_seen, observations, anomaly) '
+            'VALUES (?, ?, ?, ?, ?, 1, ?) '
+            'ON CONFLICT(device) DO UPDATE SET hostname=excluded.hostname, os=excluded.os, '
+            'last_seen=excluded.last_seen, observations=observations+1, anomaly=excluded.anomaly',
+            (device, hostname, os_name, stamp, stamp, anomaly),
+        )
+        payload = json.dumps(observation)
+        if len(payload) <= 3_000_000:
+            db.execute('INSERT INTO observations (device, ts, data) VALUES (?, ?, ?)', (device, stamp, payload))
+        db.execute(
+            'DELETE FROM observations WHERE device=? AND id NOT IN '
+            '(SELECT id FROM observations WHERE device=? ORDER BY id DESC LIMIT 10)',
+            (device, device),
+        )
+        db.execute(
+            'UPDATE commands SET status=\'pending\', dispatched=NULL WHERE device=? '
+            'AND status=\'dispatched\' AND dispatched < ?',
+            (device, (utcnow() - timedelta(minutes=5)).isoformat()),
+        )
+        commands = [dict(row) for row in db.execute(
+            'SELECT id, action, params FROM commands WHERE device=? AND status=\'pending\' ORDER BY created LIMIT 10',
+            (device,),
+        )]
+        if commands:
+            marks = ','.join('?' for _ in commands)
+            db.execute(f'UPDATE commands SET status=\'dispatched\', dispatched=? WHERE id IN ({marks})',
+                       [stamp, *[c['id'] for c in commands]])
+        db.commit()
+    for command in commands:
+        command['params'] = json.loads(command['params'])
     return {
-        'unknown_login': 'Change the account password from a trusted device, revoke active sessions, and enable multi-factor authentication.',
-        'unknown_app': 'Disconnect the affected device from the network and run a trusted security scan. Preserve relevant logs before removing software.',
-        'remote_access': 'Disconnect the affected device from the network. Review remote-access software and account sessions from a trusted device.',
-        'other': 'Record what happened, preserve relevant logs, and contact a qualified incident responder if needed.',
-    }[category]
+        'anomaly': anomaly,
+        'learning': seen < detection.WARMUP_OBSERVATIONS,
+        'observations_seen': seen + 1,
+        'alerts': reported[:10],
+        'commands': commands,
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
+    server_version = 'DeviceWatch/0.2'
+
     def respond(self, status, data, content_type='application/json; charset=utf-8'):
         if not isinstance(data, bytes):
             data = json.dumps(data).encode('utf-8')
@@ -38,54 +220,171 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy', "default-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy',
+                         "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
         self.end_headers()
         self.wfile.write(data)
 
-    def authorized(self):
-        supplied = self.headers.get('Authorization', '')
-        return bool(TOKEN) and hmac.compare_digest(supplied.encode('utf-8'), ('Bearer ' + TOKEN).encode('utf-8'))
+    def read_json(self, limit=MAX_BODY):
+        length = int(self.headers.get('Content-Length', '0'))
+        if not 0 < length <= limit:
+            raise ValueError('Invalid request size')
+        try:
+            value = json.loads(self.rfile.read(length))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise ValueError('Invalid JSON')
+        if not isinstance(value, dict):
+            raise ValueError('Expected a JSON object')
+        return value
+
+    def is_dashboard(self):
+        return check(bearer(self.headers.get('Authorization')), TOKEN)
+
+    def is_agent(self):
+        return check(bearer(self.headers.get('Authorization')), AGENT_TOKEN)
 
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path in ('/', '/app.js', '/style.css'):
-            filename = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css'}[path]
-            mime = {'/': 'text/html', '/app.js': 'text/javascript', '/style.css': 'text/css'}[path]
-            return self.respond(200, (ROOT / 'static' / filename).read_bytes(), mime + '; charset=utf-8')
-        if path != '/api/incidents':
-            return self.respond(404, {'error': 'Not found'})
-        if not self.authorized():
+        static = {
+            '/': ('index.html', 'text/html; charset=utf-8'),
+            '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
+            '/style.css': ('style.css', 'text/css; charset=utf-8'),
+        }
+        if path in static:
+            filename, mime = static[path]
+            return self.respond(200, (ROOT / 'static' / filename).read_bytes(), mime)
+        if not self.is_dashboard():
             return self.respond(401, {'error': 'Unauthorized'})
-        with sqlite3.connect(DB) as db:
-            rows = db.execute('SELECT id, created, device, category, details FROM incidents ORDER BY created DESC').fetchall()
-        return self.respond(200, [{'id': r[0], 'created': r[1], 'device': r[2], 'category': r[3], 'details': r[4], 'guidance': guidance(r[3])} for r in rows])
+        if path == '/api/devices':
+            rows = connect().execute(
+                'SELECT d.*, (SELECT COUNT(*) FROM alerts a WHERE a.device=d.device AND a.status=\'open\') AS open_alerts '
+                'FROM devices d ORDER BY d.last_seen DESC'
+            ).fetchall()
+        elif path == '/api/summary':
+            db = connect()
+            counts = {row['severity']: row['n'] for row in db.execute(
+                'SELECT severity, COUNT(*) AS n FROM alerts WHERE status=\'open\' GROUP BY severity')}
+            devices = db.execute('SELECT COUNT(*) AS n FROM devices').fetchone()['n']
+            open_total = db.execute('SELECT COUNT(*) AS n FROM alerts WHERE status=\'open\'').fetchone()['n']
+            return self.respond(200, {'devices': devices, 'open_alerts': open_total,
+                                      'by_severity': counts, 'server_time': now_iso()})
+        elif path == '/api/alerts':
+            params = parse_qs(urlsplit(self.path).query)
+            status = params.get('status', ['open'])[0]
+            if status not in ('open', 'acked', 'all'):
+                status = 'open'
+            sql = ('SELECT a.*, d.hostname FROM alerts a LEFT JOIN devices d ON d.device=a.device '
+                   + ('' if status == 'all' else 'WHERE a.status=? ') +
+                   'ORDER BY CASE a.severity WHEN \'critical\' THEN 0 WHEN \'high\' THEN 1 '
+                   'WHEN \'medium\' THEN 2 ELSE 3 END, a.last_seen DESC LIMIT 200')
+            rows = connect().execute(sql, () if status == 'all' else (status,)).fetchall()
+            result = []
+            for row in rows:
+                item = dict(row)
+                try:
+                    item['evidence'] = json.loads(item['evidence'])
+                except (TypeError, ValueError):
+                    item['evidence'] = {}
+                result.append(item)
+            return self.respond(200, result)
+        elif path == '/api/observations/latest':
+            device = parse_qs(urlsplit(self.path).query).get('device', [''])[0]
+            row = connect().execute(
+                'SELECT ts, data FROM observations WHERE device=? ORDER BY id DESC LIMIT 1', (device,)
+            ).fetchone()
+            if not row:
+                return self.respond(404, {'error': 'No observation for that device'})
+            return self.respond(200, {'ts': row['ts'], 'observation': json.loads(row['data'])})
+        elif path == '/api/commands':
+            device = parse_qs(urlsplit(self.path).query).get('device', [''])[0]
+            rows = connect().execute(
+                'SELECT id, device, action, params, created, status, completed, result FROM commands '
+                + ('WHERE device=? ' if device else '')
+                + 'ORDER BY created DESC LIMIT 50', (device,) if device else ()
+            ).fetchall()
+            return self.respond(200, [dict(row) for row in rows])
+        else:
+            return self.respond(404, {'error': 'Not found'})
+        return self.respond(200, [dict(row) for row in rows])
 
     def do_POST(self):
-        if urlsplit(self.path).path != '/api/incidents':
-            return self.respond(404, {'error': 'Not found'})
-        if not self.authorized():
-            return self.respond(401, {'error': 'Unauthorized'})
+        path = urlsplit(self.path).path
         try:
-            length = int(self.headers.get('Content-Length', '0'))
-            if not 0 < length <= MAX_BODY:
-                raise ValueError('Invalid request size')
-            data = json.loads(self.rfile.read(length))
-            if not isinstance(data, dict):
-                raise ValueError('Expected an object')
-            device, category, details = data.get('device'), data.get('category'), data.get('details')
-            if not isinstance(device, str) or not 1 <= len(device.strip()) <= 100:
-                raise ValueError('Device must be 1–100 characters')
-            if category not in ('unknown_login', 'unknown_app', 'remote_access', 'other'):
-                raise ValueError('Invalid category')
-            if not isinstance(details, str) or not 1 <= len(details.strip()) <= 4000:
-                raise ValueError('Details must be 1–4000 characters')
-        except (ValueError, TypeError, UnicodeDecodeError):
-            return self.respond(400, {'error': 'Invalid incident data'})
-        incident_id = secrets.token_hex(16)
-        created = datetime.now(timezone.utc).isoformat()
-        with sqlite3.connect(DB) as db:
-            db.execute('INSERT INTO incidents VALUES (?, ?, ?, ?, ?)', (incident_id, created, device.strip(), category, details.strip()))
-        return self.respond(201, {'id': incident_id})
+            if path == '/api/agent/observations':
+                if not self.is_agent():
+                    return self.respond(401, {'error': 'Unauthorized agent'})
+                body = self.read_json()
+                device = body.get('device')
+                if not isinstance(device, str) or not 1 <= len(device.strip()) <= 100:
+                    raise ValueError('Invalid device name')
+                result = analyse(device.strip(), body.get('observation'), str(body.get('agent_version') or ''))
+                return self.respond(200, result)
+            if path == '/api/agent/results':
+                if not self.is_agent():
+                    return self.respond(401, {'error': 'Unauthorized agent'})
+                body = self.read_json(64 * 1024)
+                command_id = body.get('command_id')
+                device = body.get('device')
+                status = body.get('status')
+                result = body.get('result')
+                if status not in ('completed', 'failed') or not isinstance(result, dict):
+                    raise ValueError('Invalid command result')
+                if not isinstance(command_id, str) or not isinstance(device, str):
+                    raise ValueError('Invalid command result')
+                with connect() as db:
+                    row = db.execute('SELECT id FROM commands WHERE id=? AND device=?', (command_id, device)).fetchone()
+                    if not row:
+                        return self.respond(404, {'error': 'Unknown command'})
+                    db.execute('UPDATE commands SET status=?, completed=?, result=? WHERE id=?',
+                               (status, now_iso(), json.dumps(result), command_id))
+                    db.commit()
+                return self.respond(200, {'ok': True})
+            if not self.is_dashboard():
+                return self.respond(401, {'error': 'Unauthorized'})
+            body = self.read_json(64 * 1024)
+            if path == '/api/commands':
+                device = body.get('device')
+                action = body.get('action')
+                if not isinstance(device, str) or not isinstance(action, str):
+                    raise ValueError('device and action are required')
+                params = validate_command(action, body.get('params') or {})
+                with connect() as db:
+                    if not db.execute('SELECT 1 FROM devices WHERE device=?', (device,)).fetchone():
+                        return self.respond(404, {'error': 'Unknown device'})
+                    pending = db.execute(
+                        'SELECT COUNT(*) AS n FROM commands WHERE device=? AND status=\'pending\'', (device,)
+                    ).fetchone()['n']
+                    if pending >= 20:
+                        return self.respond(429, {'error': 'Too many queued commands'})
+                    command_id = secrets.token_hex(12)
+                    db.execute('INSERT INTO commands (id, device, action, params, created) VALUES (?, ?, ?, ?, ?)',
+                               (command_id, device, action, json.dumps(params), now_iso()))
+                    db.commit()
+                return self.respond(201, {'id': command_id, 'status': 'pending'})
+            if path.startswith('/api/alerts/') and path.endswith('/ack'):
+                alert_id = path[len('/api/alerts/'):-len('/ack')]
+                with connect() as db:
+                    updated = db.execute('UPDATE alerts SET status=\'acked\' WHERE id=?', (alert_id,)).rowcount
+                    db.commit()
+                if not updated:
+                    return self.respond(404, {'error': 'Unknown alert'})
+                return self.respond(200, {'ok': True})
+            if path.startswith('/api/alerts/') and path.endswith('/allow'):
+                alert_id = path[len('/api/alerts/'):-len('/allow')]
+                with connect() as db:
+                    row = db.execute('SELECT device, signature FROM alerts WHERE id=?', (alert_id,)).fetchone()
+                    if not row:
+                        return self.respond(404, {'error': 'Unknown alert'})
+                    db.execute('INSERT OR IGNORE INTO allowlist (device, signature, created) VALUES (?, ?, ?)',
+                               (row['device'], row['signature'], now_iso()))
+                    db.execute('UPDATE alerts SET status=\'acked\' WHERE id=?', (alert_id,))
+                    db.commit()
+                return self.respond(200, {'ok': True})
+            return self.respond(404, {'error': 'Not found'})
+        except ValueError as exc:
+            return self.respond(400, {'error': str(exc)})
 
 
 def main():
@@ -94,9 +393,10 @@ def main():
     init_db()
     host = os.environ.get('WATCH_HOST', '127.0.0.1')
     port = int(os.environ.get('WATCH_PORT', '8765'))
-    print(f'Listening on http://{host}:{port}', flush=True)
+    print(f'Device Watch listening on http://{host}:{port}', flush=True)
     ThreadingHTTPServer((host, port), Handler).serve_forever()
 
 
 if __name__ == '__main__':
     main()
+

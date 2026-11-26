@@ -8,13 +8,31 @@ from http.server import ThreadingHTTPServer
 
 import server
 
+DASHBOARD = 'd' * 40
+AGENT = 'a' * 40
 
-class DashboardTest(unittest.TestCase):
+
+def observation(**overrides):
+    base = {
+        'hostname': 'TEST-PC',
+        'os': 'Windows 11',
+        'processes': [{'pid': 100, 'name': 'explorer.exe', 'path': 'C:\\Windows\\explorer.exe'}],
+        'connections': [],
+        'autoruns': [],
+        'logon_failures': [],
+        'defender_threats': [],
+    }
+    base.update(overrides)
+    return base
+
+
+class ServerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         server.DB = os.path.join(cls.tmp.name, 'test.sqlite3')
-        server.TOKEN = 'x' * 32
+        server.TOKEN = DASHBOARD
+        server.AGENT_TOKEN = AGENT
         server.init_db()
         cls.http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         cls.thread = threading.Thread(target=cls.http.serve_forever, daemon=True)
@@ -29,27 +47,126 @@ class DashboardTest(unittest.TestCase):
 
     def request(self, method, path, body=None, token=None):
         conn = http.client.HTTPConnection('127.0.0.1', self.http.server_port)
-        headers = {} if token is None else {'Authorization': 'Bearer ' + token}
-        conn.request(method, path, body, headers)
+        headers = {'Content-Type': 'application/json'}
+        if token:
+            headers['Authorization'] = 'Bearer ' + token
+        payload = json.dumps(body) if body is not None else None
+        conn.request(method, path, payload, headers)
         response = conn.getresponse()
-        data = response.read()
+        raw = response.read()
         conn.close()
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = raw
         return response.status, data
 
-    def test_shared_incidents_and_authentication(self):
-        self.assertEqual(self.request('GET', '/api/incidents')[0], 401)
-        self.assertEqual(self.request('POST', '/api/incidents', '{}', 'wrong')[0], 401)
-        self.assertEqual(self.request('POST', '/api/incidents', '{}', server.TOKEN)[0], 400)
-        payload = json.dumps({'device': 'Android', 'category': 'remote_access', 'details': '<script>test</script>'})
-        self.assertEqual(self.request('POST', '/api/incidents', payload, server.TOKEN)[0], 201)
-        status, body = self.request('GET', '/api/incidents', token=server.TOKEN)
-        self.assertEqual(status, 200)
-        item = json.loads(body)[0]
-        self.assertEqual(item['device'], 'Android')
-        self.assertEqual(item['details'], '<script>test</script>')
-        self.assertIn('Disconnect', item['guidance'])
+    def ingest(self, device, obs=None, token=AGENT):
+        return self.request('POST', '/api/agent/observations',
+                            {'device': device, 'agent_version': 'test', 'observation': obs or observation()}, token)
+
+    def seed(self, device, count=20):
+        for _ in range(count):
+            status, _ = self.ingest(device)
+            self.assertEqual(status, 200)
+
+    def test_authentication_and_static_files(self):
+        self.assertEqual(self.request('GET', '/api/devices')[0], 401)
+        self.assertEqual(self.request('GET', '/api/alerts')[0], 401)
+        self.assertEqual(self.request('GET', '/api/devices', token=AGENT)[0], 401)
+        self.assertEqual(self.ingest('PC', token=DASHBOARD)[0], 401)
         self.assertEqual(self.request('GET', '/')[0], 200)
-        self.assertEqual(self.request('GET', '/server.py')[0], 404)
+        self.assertEqual(self.request('GET', '/server.py', token=DASHBOARD)[0], 404)
+        self.assertEqual(self.request('POST', '/api/agent/observations', {'device': 'x'}, AGENT)[0], 400)
+
+    def test_ingest_alert_dedupe_and_ack(self):
+        device = 'PC-ALERT'
+        self.seed(device)
+        malicious = observation(
+            processes=[{'pid': 9, 'name': 'svch0st.exe',
+                        'path': 'C:\\Users\\me\\AppData\\Local\\Temp\\svch0st.exe'}],
+            connections=[{'pid': 9, 'process_name': 'svch0st.exe', 'remote_ip': '8.8.8.8', 'remote_port': 4444}],
+        )
+        status, result = self.ingest(device, malicious)
+        self.assertEqual(status, 200)
+        self.assertFalse(result['learning'])
+        self.assertGreaterEqual(result['anomaly'], 70)
+        self.assertGreaterEqual(len(result['alerts']), 2)
+
+        status, alerts = self.request('GET', '/api/alerts', token=DASHBOARD)
+        self.assertEqual(status, 200)
+        matching = [a for a in alerts if a['device'] == device]
+        self.assertGreaterEqual(len(matching), 2)
+        self.assertTrue(all(a['evidence'] for a in matching))
+        first = matching[0]
+
+        status, second = self.ingest(device, malicious)
+        self.assertEqual(status, 200)
+        status, alerts_again = self.request('GET', '/api/alerts', token=DASHBOARD)
+        same = [a for a in alerts_again if a['id'] == first['id']]
+        self.assertEqual(len(same), 1)
+        self.assertEqual(same[0]['count'], 2)
+
+        self.assertEqual(self.request('POST', f'/api/alerts/{first["id"]}/ack', {}, DASHBOARD)[0], 200)
+        status, open_alerts = self.request('GET', '/api/alerts?status=open', token=DASHBOARD)
+        self.assertNotIn(first['id'], [a['id'] for a in open_alerts])
+
+    def test_allowlist_and_summary(self):
+        device = 'PC-ALLOW'
+        self.seed(device)
+        malicious = observation(processes=[
+            {'pid': 7, 'name': 'AnyDesk.exe', 'path': 'C:\\Program Files\\AnyDesk\\AnyDesk.exe'}])
+        _, result = self.ingest(device, malicious)
+        self.assertTrue(result['alerts'])
+        alert_id = result['alerts'][0]['id']
+        self.assertEqual(self.request('POST', f'/api/alerts/{alert_id}/allow', {}, DASHBOARD)[0], 200)
+        _, again = self.ingest(device, malicious)
+        self.assertEqual(again['alerts'], [])
+        status, summary = self.request('GET', '/api/summary', token=DASHBOARD)
+        self.assertEqual(status, 200)
+        self.assertIn('by_severity', summary)
+        self.assertGreaterEqual(summary['devices'], 1)
+
+    def test_command_queue_and_result(self):
+        device = 'PC-COMMAND'
+        self.seed(device, count=1)
+        status, command = self.request('POST', '/api/commands', {
+            'device': device, 'action': 'block_ip', 'params': {'ip': '8.8.8.8', 'minutes': 60}},
+            DASHBOARD)
+        self.assertEqual(status, 201)
+        _, queued = self.request('GET', f'/api/commands?device={device}', token=DASHBOARD)
+        self.assertEqual(queued[0]['status'], 'pending')
+
+        _, result = self.ingest(device)
+        self.assertEqual(result['commands'][0]['action'], 'block_ip')
+        _, claimed = self.request('GET', f'/api/commands?device={device}', token=DASHBOARD)
+        self.assertEqual(claimed[0]['status'], 'dispatched')
+
+        status, _ = self.request('POST', '/api/agent/results', {
+            'command_id': command['id'], 'device': device, 'status': 'completed',
+            'result': {'blocked': '8.8.8.8'}}, AGENT)
+        self.assertEqual(status, 200)
+        _, completed = self.request('GET', f'/api/commands?device={device}', token=DASHBOARD)
+        self.assertEqual(completed[0]['status'], 'completed')
+        self.assertIn('blocked', completed[0]['result'])
+
+        self.assertEqual(self.request('POST', '/api/commands', {
+            'device': device, 'action': 'block_ip', 'params': {'ip': '127.0.0.1'}}, DASHBOARD)[0], 400)
+        self.assertEqual(self.request('POST', '/api/commands', {
+            'device': device, 'action': 'kill_process', 'params': {'pid': 4}}, DASHBOARD)[0], 400)
+        self.assertEqual(self.request('POST', '/api/commands', {
+            'device': device, 'action': 'format_disk', 'params': {}}, DASHBOARD)[0], 400)
+
+    def test_defender_alert_during_learning(self):
+        device = 'PC-DEFENDER'
+        _, result = self.ingest(device, observation(defender_threats=[
+            {'threat': 'Trojan:Win32/Test', 'path': 'C:\\bad.exe'}]))
+        self.assertTrue(result['learning'])
+        self.assertTrue(result['alerts'])
+        status, alerts = self.request('GET', '/api/alerts', token=DASHBOARD)
+        defenders = [a for a in alerts if a['device'] == device]
+        self.assertEqual(len(defenders), 1)
+        self.assertEqual(defenders[0]['severity'], 'critical')
 
 
 if __name__ == '__main__':

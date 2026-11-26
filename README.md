@@ -1,26 +1,109 @@
 # Device Watch
 
-A small, self-hosted incident journal accessible from Windows and Android browsers. Devices connected to the same server share incident notes; refresh to see changes. Suggested actions are fixed rules, not AI.
+Self-hosted behavioural intrusion monitoring for **your own Windows PC**, with an alert and response dashboard that also works in an Android browser. A Windows agent collects endpoint activity; the server learns a per-device baseline, scores anomalies, stores evidence, and queues containment actions.
 
-**This is not a security monitoring product.** It does not continuously watch devices, detect malware or remote access, isolate devices, collect forensic evidence automatically, or establish an intruder's identity. It does not access anyone else's device. Use Windows Security and Android's built-in protections, keep systems updated, and consult a qualified incident responder for suspected compromise. If concerned, disconnect the affected device from networks and change passwords from a trusted device.
+![status](https://img.shields.io/badge/status-prototype-orange)
 
-## Run
+## What it detects
 
-Requires Python 3.9 or newer, with no external dependencies. On the server machine, generate a long random secret and set `WATCH_TOKEN` before starting `python server.py`. For example, in Windows PowerShell:
+| Signal | Collected from | Example alert |
+| --- | --- | --- |
+| Remote-control software | Process list | AnyDesk, TeamViewer, RustDesk, ScreenConnect, VNC, Quick Assist |
+| Process masquerading | Process name and path | `scvhost.exe` outside `System32` |
+| Execution from risky folders | Process path and connections | Executable in `%TEMP%` with an outbound connection |
+| New external destinations | TCP connections | First-ever connection to an IP on port 4444 |
+| New autostarts | Registry `Run`/`RunOnce`, Startup folders | A new program configured to start at sign-in |
+| Failed sign-in bursts | Windows Security log 4625 | Six failures for one account in ten minutes |
+| Defender detections | Microsoft Defender history | Active `Trojan:Win32/...` detection |
+| Behavioural novelty | Learned baseline | Many never-before-seen programs at once |
 
-```powershell
-$env:WATCH_TOKEN = python -c "import secrets; print(secrets.token_urlsafe(32))"
-python server.py
+The anomaly score is an **unsupervised statistical model per device**, not a malware classifier and not a large language model. It compares current process identities, destinations and autostarts with what that device normally does. Novel but legitimate software will be flagged and needs review.
+
+## What it cannot do
+
+- It cannot guarantee detection of every intruder, kernel-level malware, fileless attacks or a compromised administrator account.
+- It is not an antivirus and does not scan files or memory. Keep Microsoft Defender enabled.
+- It does not identify *who* an intruder is or where they are. It records the observable evidence (process, hash, address, port, sign-in events).
+- It does not automatically cut the whole device off the network. Full network isolation is a manual decision because it can lock you out of your own PC. The agent can block a specific remote IP, stop a process, and copy a file for evidence.
+- It does **not** access, scan or counter-hack the intruder's device. Unauthorised access to another system is illegal in most jurisdictions and would destroy evidence.
+- If malware runs with administrator rights it may stop or tamper with the agent. This is a user-mode monitoring tool, not a tamper-proof security product.
+
+For a suspected serious compromise: disconnect the PC from the network, use another trusted device to change passwords and revoke sessions, preserve the evidence folder, and contact a qualified incident responder.
+
+## Architecture
+
+```
+Windows agent (collect.ps1 + agent.py)
+        |  observations over authenticated HTTPS
+        v
+Device Watch server (Python, SQLite)
+  baseline -> anomaly scoring -> alerts -> evidence
+        |  queued commands
+        v
+Agent executes: block IP / stop process / quarantine copy / collect evidence
+
+Windows or Android browser -> dashboard (same server)
 ```
 
-Open `http://127.0.0.1:8765` on that machine and enter the token from `$env:WATCH_TOKEN`. Keep the token private. Data is stored in `incidents.sqlite3` beside the server; protect and back up this file. The token grants full read and write access to all incidents. Restart with the same token to keep access; changing it invalidates the old token.
+The server and dashboard are the same Python process. There is no Android APK; Android connects through its browser, and the dashboard can be added to the home screen.
 
-For Android or another PC to connect, deploy the server behind a properly configured HTTPS reverse proxy with access restricted to trusted users or a VPN. Use the HTTPS address in each browser and the same token. The server itself provides **no TLS**; do not expose its HTTP port to untrusted networks or send the token over plain HTTP. The default listener is loopback only. `WATCH_HOST`, `WATCH_PORT`, and `WATCH_DB` can change the bind address, port, and database path. This prototype has no user accounts, rate limiting, encryption at rest, automatic sync, or production hardening. Do not expose it publicly.
+## Install on Windows
 
-Run tests with `python -m unittest discover -s tests -v`.
+1. Download `DeviceWatch-Windows.zip` from the [latest release](https://github.com/pirateboxstudio/venusflytrapAI/releases/latest) and extract it.
+2. Install Python 3.9 or newer from python.org, including the **Python launcher** and **Add python.exe to PATH**.
+3. Double-click **Install Device Watch.cmd**. It installs to `%LOCALAPPDATA%\DeviceWatch` without administrator rights and preserves `token.txt` and `watch.sqlite3` on reinstall.
+4. Start **Start Device Watch.cmd**. It opens the dashboard and prints the token. Enter that token in the browser.
+5. Start **Start Device Watch Agent.cmd**. Keep both console windows open. The first 20 observations build the baseline; the dashboard shows `Learning baseline` until then.
 
-## Windows installer
+For sign-in failure monitoring the agent must run elevated; right-click **Start Device Watch Agent.cmd** and choose **Run as administrator**. Without elevation it still monitors processes, connections, autostarts and Defender history, and reports that the Security log is unavailable.
 
-Extract the entire installer ZIP, install Python 3.9 or newer from python.org (including the Python launcher), and double-click `Install Device Watch.cmd`. It installs for the current Windows user in `%LOCALAPPDATA%\DeviceWatch` and does not require administrator access. Open `Start Device Watch.cmd` in that folder; keep the console window open and enter the token it displays into the browser. The installer preserves `token.txt` and `incidents.sqlite3` on reinstall. Protect the installation folder: anyone who can read the token or database has access to your incident notes. To uninstall, delete the installation folder; this also deletes the token and incident history, so back them up first if needed.
+To start the agent automatically at sign-in, right-click **Install Agent Autostart.cmd** and choose **Run as administrator**. Remove it with **Remove Agent Autostart.cmd**.
 
-The launcher only listens on the local PC. It does not set up secure remote access or an Android APK. To use Android, arrange the HTTPS proxy or VPN deployment described above and open it in Android's browser.
+## Android and remote access
+
+The server speaks plain HTTP and binds to `127.0.0.1` by default. To use Android, put the server behind a properly configured HTTPS reverse proxy with authentication, or reach it through a VPN such as WireGuard or Tailscale. Open the HTTPS address in Chrome and enter the token. Do **not** expose the raw HTTP port to the internet; the token would travel in clear text.
+
+No Android app is included. The dashboard is responsive and can be installed to the home screen from Chrome's menu.
+
+## Dashboard and response actions
+
+- **Devices**: online/offline, last check-in, anomaly score, baseline progress.
+- **Alerts**: severity, first/last seen, repeat count, evidence fields, acknowledge, mark as expected.
+- **Block address**: adds expiring inbound and outbound Windows Firewall rules for the remote IP (5–1440 minutes, default 60). Requires an elevated agent. The running agent removes the rule at expiry; if the agent is stopped, remove it manually with `Remove-NetFirewallRule -DisplayName "Device Watch Block <ip>"`.
+- **Stop process**: re-checks the PID and process name before stopping it to avoid killing a recycled PID. PIDs 4 and below are refused.
+- **Quarantine copy**: copies the file to `evidence\quarantine` with its SHA-256 in the name and marks the copy read-only. The original is not deleted.
+- **Collect evidence**: writes the latest observation and platform details to the evidence folder.
+
+Evidence is stored under `%LOCALAPPDATA%\DeviceWatch\evidence`. Protect it; it can contain usernames, paths and remote addresses. Response history is in the dashboard and in the `commands` table.
+
+## Configuration
+
+Server environment variables:
+
+- `WATCH_TOKEN` (required, at least 32 characters): dashboard token.
+- `WATCH_AGENT_TOKEN` (optional): separate agent token; defaults to `WATCH_TOKEN`.
+- `WATCH_HOST` (default `127.0.0.1`), `WATCH_PORT` (default `8765`), `WATCH_DB` (default `watch.sqlite3`).
+
+Agent options: `--server`, `--token-file`, `--token`, `--device`, `--interval` (default 15 seconds, minimum 5), `--fixture FILE` for replay testing, `--evidence-dir`.
+
+## Security notes
+
+- The dashboard token grants full read/write access, including queuing commands. Keep it private and use a separate `WATCH_AGENT_TOKEN` when exposing the dashboard.
+- The database and tokens are **not encrypted at rest**. Use full-disk encryption and restrict the install folder to your Windows account.
+- There are no user accounts, audit log, rate limiting or multi-user roles. This is a single-operator prototype; do not expose it publicly.
+- The dashboard is served with a restrictive Content Security Policy and all dynamic text is rendered with `textContent` to avoid script injection from process names.
+- Alerts are deduplicated per device and signature for one hour, then a new alert is opened if the behaviour persists.
+
+## Development
+
+Requires Python 3.9+. No third-party packages.
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The test suite covers detection rules, baseline warm-up, alert deduplication, allowlisting, authentication, command validation and dispatch, agent execution, evidence hashing, offline queuing, and installer reinstall preservation. The Windows PowerShell collectors and firewall actions cannot be executed in the Linux test environment; they are reviewed but not covered by automated tests.
+
+## Legal and ethical use
+
+Use this only on devices you own or are explicitly authorised to monitor. Do not use it to access, surveil or retaliate against another person's device. If you believe you are under attack, preserve logs and contact law enforcement or a qualified incident responder rather than attempting counter-access.

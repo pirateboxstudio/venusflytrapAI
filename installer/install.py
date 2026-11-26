@@ -15,8 +15,11 @@ def install(destination):
         raise ValueError('Installation directory must differ from the source directory')
     destination.mkdir(parents=True, exist_ok=True)
     (destination / 'static').mkdir(exist_ok=True)
-    for name in ('server.py', 'launch.py'):
+    (destination / 'agent').mkdir(exist_ok=True)
+    for name in ('server.py', 'launch.py', 'detection.py'):
         shutil.copy2(SOURCE / name, destination / name)
+    for name in ('agent.py', 'collect.ps1'):
+        shutil.copy2(SOURCE / 'agent' / name, destination / 'agent' / name)
     for name in ('index.html', 'app.js', 'style.css'):
         shutil.copy2(SOURCE / 'static' / name, destination / 'static' / name)
     token_path = destination / 'token.txt'
@@ -33,6 +36,33 @@ def install(destination):
     launcher = destination / 'Start Device Watch.cmd'
     launcher.write_text(
         '@echo off\r\ncd /d "%~dp0"\r\npy -3 launch.py\r\nif errorlevel 1 pause\r\n', encoding='utf-8', newline='')
+    (destination / 'Start Device Watch Agent.cmd').write_text(
+        '@echo off\r\ncd /d "%~dp0"\r\n'
+        'echo Starting the monitoring agent. Administrator rights are needed for sign-in logs.\r\n'
+        'py -3 agent\\agent.py --server http://127.0.0.1:8765 --token-file token.txt\r\n'
+        'if errorlevel 1 pause\r\n', encoding='utf-8', newline='')
+    (destination / 'Install Agent Autostart.cmd').write_text(
+        '@echo off\r\ncd /d "%~dp0"\r\n'
+        'net session >nul 2>&1\r\n'
+        'if errorlevel 1 (\r\n'
+        '  echo Run this file as administrator to install the at-logon monitoring task.\r\n'
+        '  pause\r\n  exit /b 1\r\n)\r\n'
+        'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install_autostart.ps1"\r\n'
+        'pause\r\n', encoding='utf-8', newline='')
+    (destination / 'Remove Agent Autostart.cmd').write_text(
+        '@echo off\r\n'
+        'schtasks /Delete /TN "Device Watch Agent" /F\r\n'
+        'echo If the task was removed, monitoring will no longer start automatically.\r\npause\r\n',
+        encoding='utf-8', newline='')
+    (destination / 'install_autostart.ps1').write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        "$launcher = Join-Path $PSScriptRoot 'Start Device Watch Agent.cmd'\n"
+        "$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/c \"\"{0}\"\"' -f $launcher)\n"
+        "$trigger = New-ScheduledTaskTrigger -AtLogOn\n"
+        "Register-ScheduledTask -TaskName 'Device Watch Agent' -Action $action -Trigger $trigger "
+        "-RunLevel Highest -Force | Out-Null\n"
+        "Write-Host 'Autostart installed. The agent will run at every sign-in with elevated rights.'\n",
+        encoding='utf-8', newline='')
     if os.name == 'nt':
         create_desktop_shortcut(launcher)
     return destination

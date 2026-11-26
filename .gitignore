@@ -1,3 +1,7 @@
 __pycache__/
 *.py[cod]
-incidents.sqlite3
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+agent-queue.jsonl
+evidence/

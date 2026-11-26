@@ -12,7 +12,8 @@ def main():
     if len(token) < 32:
         raise SystemExit('Invalid token.txt; expected a token of at least 32 characters.')
     server.TOKEN = token
-    server.DB = str(root / 'incidents.sqlite3')
+    server.AGENT_TOKEN = os.environ.get('WATCH_AGENT_TOKEN') or token
+    server.DB = str(root / 'watch.sqlite3')
     # Keep the bundled launcher local-only. Use a separately configured server
     # and HTTPS proxy or VPN for access from other devices.
     os.environ['WATCH_HOST'] = '127.0.0.1'
