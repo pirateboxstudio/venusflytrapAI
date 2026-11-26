@@ -29,7 +29,7 @@ cp "$ROOT/server.py" "$ROOT/launch.py" "$ROOT/detection.py" "$ROOT/README.md" "$
 cp -R "$ROOT/agent" "$ROOT/static" "$PAYLOAD/"
 cp "$ROOT"/installer/templates/*.cmd "$ROOT"/installer/templates/*.ps1 "$PAYLOAD/"
 cp "$ROOT/installer/windows-bootstrap.py" "$PAYLOAD/bootstrap.py"
-sed -i 's/$/\r/' "$PAYLOAD"/*.cmd
+python3 -c "import pathlib,sys; [p.write_bytes(p.read_bytes().replace(b'\\r\\n', b'\\n').replace(b'\\n', b'\\r\\n')) for p in map(pathlib.Path, sys.argv[1:])]" "$PAYLOAD"/*.cmd
 if [ -f "$ROOT/dist/DeviceWatchAgent.apk" ]; then
   cp "$ROOT/dist/DeviceWatchAgent.apk" "$PAYLOAD/DeviceWatchAgent.apk"
 fi
