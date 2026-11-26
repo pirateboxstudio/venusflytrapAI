@@ -23,7 +23,10 @@ TOKEN = os.environ.get('WATCH_TOKEN', '')
 AGENT_TOKEN = os.environ.get('WATCH_AGENT_TOKEN', '') or TOKEN
 MAX_BODY = 4 * 1024 * 1024
 OFFLINE_AFTER = timedelta(seconds=120)
-ACTIONS = {'block_ip', 'unblock_ip', 'kill_process', 'quarantine_file', 'collect_forensics'}
+ACTIONS = {'block_ip', 'unblock_ip', 'kill_process', 'quarantine_file', 'collect_forensics',
+           'isolate_network', 'restore_network', 'lock_device'}
+WINDOWS_ACTIONS = {'block_ip', 'unblock_ip', 'kill_process', 'quarantine_file', 'collect_forensics'}
+ANDROID_ACTIONS = {'collect_forensics', 'isolate_network', 'restore_network', 'lock_device'}
 
 
 def utcnow():
@@ -48,7 +51,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS devices (
             device TEXT PRIMARY KEY, hostname TEXT, os TEXT, first_seen TEXT NOT NULL,
             last_seen TEXT NOT NULL, observations INTEGER NOT NULL DEFAULT 0,
-            anomaly INTEGER NOT NULL DEFAULT 0);
+            anomaly INTEGER NOT NULL DEFAULT 0, platform TEXT NOT NULL DEFAULT 'windows',
+            capabilities TEXT NOT NULL DEFAULT '[]');
         CREATE TABLE IF NOT EXISTS observations (
             id INTEGER PRIMARY KEY AUTOINCREMENT, device TEXT NOT NULL,
             ts TEXT NOT NULL, data TEXT NOT NULL);
@@ -73,6 +77,11 @@ def init_db():
             dispatched TEXT, completed TEXT, result TEXT);
         CREATE INDEX IF NOT EXISTS commands_pending ON commands(device, status);
         ''')
+        columns = {row['name'] for row in db.execute('PRAGMA table_info(devices)')}
+        if 'platform' not in columns:
+            db.execute("ALTER TABLE devices ADD COLUMN platform TEXT NOT NULL DEFAULT 'windows'")
+        if 'capabilities' not in columns:
+            db.execute("ALTER TABLE devices ADD COLUMN capabilities TEXT NOT NULL DEFAULT '[]'")
 
 
 def bearer(header):
@@ -95,9 +104,10 @@ def valid_ip(value):
     return str(address)
 
 
-def validate_command(action, params):
-    if action not in ACTIONS:
-        raise ValueError('Unsupported action')
+def validate_command(action, params, platform='windows'):
+    allowed = ANDROID_ACTIONS if platform == 'android' else WINDOWS_ACTIONS
+    if action not in allowed:
+        raise ValueError(f'Action {action} is not supported on {platform}')
     if not isinstance(params, dict):
         raise ValueError('params must be an object')
     if action in ('block_ip', 'unblock_ip'):
@@ -121,6 +131,11 @@ def validate_command(action, params):
         if not isinstance(path, str) or not 1 <= len(path) <= 1000:
             raise ValueError('A file path is required')
         return {'path': path}
+    if action == 'isolate_network':
+        minutes = params.get('minutes', 15)
+        if not isinstance(minutes, int) or not 5 <= minutes <= 120:
+            raise ValueError('minutes must be between 5 and 120')
+        return {'minutes': minutes}
     return {}
 
 
@@ -128,6 +143,9 @@ def analyse(device, observation, agent_version):
     if not isinstance(observation, dict):
         raise ValueError('observation must be an object')
     stamp = now_iso()
+    platform = 'android' if str(observation.get('platform', '')).lower() == 'android' else 'windows'
+    android = observation.get('android') if isinstance(observation.get('android'), dict) else {}
+    capabilities = [str(item) for item in (android.get('capabilities') or []) if str(item) in ACTIONS][:20]
     with connect() as db:
         device_row = db.execute('SELECT observations FROM devices WHERE device=?', (device,)).fetchone()
         seen = device_row['observations'] if device_row else 0
@@ -170,11 +188,12 @@ def analyse(device, observation, agent_version):
         hostname = str(observation.get('hostname') or device)[:200]
         os_name = str(observation.get('os') or '')[:200]
         db.execute(
-            'INSERT INTO devices (device, hostname, os, first_seen, last_seen, observations, anomaly) '
-            'VALUES (?, ?, ?, ?, ?, 1, ?) '
+            'INSERT INTO devices (device, hostname, os, first_seen, last_seen, observations, anomaly, '
+            'platform, capabilities) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?) '
             'ON CONFLICT(device) DO UPDATE SET hostname=excluded.hostname, os=excluded.os, '
-            'last_seen=excluded.last_seen, observations=observations+1, anomaly=excluded.anomaly',
-            (device, hostname, os_name, stamp, stamp, anomaly),
+            'last_seen=excluded.last_seen, observations=observations+1, anomaly=excluded.anomaly, '
+            'platform=excluded.platform, capabilities=excluded.capabilities',
+            (device, hostname, os_name, stamp, stamp, anomaly, platform, json.dumps(capabilities)),
         )
         payload = json.dumps(observation)
         if len(payload) <= 3_000_000:
@@ -210,7 +229,7 @@ def analyse(device, observation, agent_version):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'DeviceWatch/0.2'
+    server_version = 'DeviceWatch/0.3'
 
     def respond(self, status, data, content_type='application/json; charset=utf-8'):
         if not isinstance(data, bytes):
@@ -278,7 +297,7 @@ class Handler(BaseHTTPRequestHandler):
             status = params.get('status', ['open'])[0]
             if status not in ('open', 'acked', 'all'):
                 status = 'open'
-            sql = ('SELECT a.*, d.hostname FROM alerts a LEFT JOIN devices d ON d.device=a.device '
+            sql = ('SELECT a.*, d.hostname, d.platform FROM alerts a LEFT JOIN devices d ON d.device=a.device '
                    + ('' if status == 'all' else 'WHERE a.status=? ') +
                    'ORDER BY CASE a.severity WHEN \'critical\' THEN 0 WHEN \'high\' THEN 1 '
                    'WHEN \'medium\' THEN 2 ELSE 3 END, a.last_seen DESC LIMIT 200')
@@ -352,10 +371,12 @@ class Handler(BaseHTTPRequestHandler):
                 action = body.get('action')
                 if not isinstance(device, str) or not isinstance(action, str):
                     raise ValueError('device and action are required')
-                params = validate_command(action, body.get('params') or {})
                 with connect() as db:
-                    if not db.execute('SELECT 1 FROM devices WHERE device=?', (device,)).fetchone():
+                    device_row = db.execute('SELECT platform FROM devices WHERE device=?', (device,)).fetchone()
+                    if not device_row:
                         return self.respond(404, {'error': 'Unknown device'})
+                    params = validate_command(action, body.get('params') or {},
+                                              device_row['platform'] or 'windows')
                     pending = db.execute(
                         'SELECT COUNT(*) AS n FROM commands WHERE device=? AND status=\'pending\'', (device,)
                     ).fetchone()['n']

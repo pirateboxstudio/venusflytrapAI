@@ -40,6 +40,8 @@ p { line-height: 1.45; }
 .pill { display: inline-block; padding: .2rem .55rem; border-radius: 999px; background: #e7ebf2; font-size: .75rem; font-weight: 600; white-space: nowrap; }
 .pill.online { background: #dff3e6; color: var(--ok); }
 .pill.offline { background: #fde2df; color: var(--danger); }
+.pill.android { background: #dff0e6; color: #1f6f43; }
+.pill.windows { background: #e3ecf8; color: #235184; }
 .bar { height: 7px; background: #e7ebf2; border-radius: 999px; overflow: hidden; margin: .5rem 0; }
 .fill { height: 100%; background: #3b82c4; }
 .fill.high { background: var(--high); }

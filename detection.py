@@ -112,6 +112,163 @@ def _finding(kind, title, severity, key, evidence, details, actions=None):
     )
 
 
+def _android_findings(android, counts):
+    """Android-specific detections for observations from the native agent."""
+    findings = []
+    apps = {}
+    for app in android.get('apps') or []:
+        if isinstance(app, dict) and app.get('package'):
+            apps[_norm(app.get('package'))] = app
+    known_processes = {key.split('|', 1)[0] for (kind, key) in counts if kind == 'process'}
+    known_autoruns = {key for (kind, key) in counts if kind == 'autorun'}
+
+    def severity_for(package, high='high', known='medium'):
+        return known if _norm(package) in known_processes else high
+
+    for app in (android.get('new_installs') or [])[:20]:
+        if not isinstance(app, dict) or not app.get('package'):
+            continue
+        package = str(app.get('package'))
+        label = str(app.get('label') or package)
+        sensitive = [str(p) for p in (app.get('sensitive_permissions') or [])][:12]
+        installer = _norm(app.get('installer'))
+        sideloaded = installer in ('sideloaded', 'unknown', '')
+        remote = bool(app.get('remote_access'))
+        if remote or (sensitive and sideloaded):
+            severity = 'high'
+        elif sensitive:
+            severity = 'medium'
+        else:
+            severity = 'low'
+        findings.append(_finding(
+            'android_new_app',
+            f'New Android app installed: {label}',
+            severity,
+            (package, app.get('first_install')),
+            {'package': package, 'label': label, 'installer': installer or 'unknown',
+             'sensitive_permissions': sensitive, 'remote_access': remote,
+             'age_hours': app.get('age_hours')},
+            'Review this installation. High severity reflects remote-access capability, '
+            'sensitive permissions, or a sideloaded installer.',
+            ['collect_forensics'],
+        ))
+
+    for package in (android.get('remote_access_apps') or [])[:20]:
+        package = str(package)
+        app = apps.get(_norm(package), {})
+        findings.append(_finding(
+            'android_remote_app',
+            f'Remote-access app installed: {app.get("label") or package}',
+            severity_for(package),
+            (package,),
+            {'package': package, 'label': app.get('label') or package,
+             'installer': app.get('installer') or 'unknown'},
+            'Remote-control software can grant someone access to this phone. '
+            'Confirm that you installed it and that its sessions are expected.',
+            ['collect_forensics'],
+        ))
+
+    for package in (android.get('accessibility') or [])[:20]:
+        package = str(package)
+        key = f'accessibility|{_norm(package)}|{_norm(package)}'
+        known = key in known_autoruns
+        findings.append(_finding(
+            'android_accessibility',
+            f'Accessibility service enabled: {package}',
+            'low' if known else 'high',
+            ('accessibility', package),
+            {'package': package},
+            'Accessibility services can read screen content and perform actions. '
+            'Malware abuses this capability; screen readers and password managers also use it.',
+            ['collect_forensics'],
+        ))
+
+    for package in (android.get('device_admins') or [])[:20]:
+        package = str(package)
+        key = f'deviceadmin|{_norm(package)}|{_norm(package)}'
+        findings.append(_finding(
+            'android_device_admin',
+            f'Device administrator active: {package}',
+            'medium' if key in known_autoruns else 'high',
+            ('device_admin', package),
+            {'package': package},
+            'A device administrator can lock or erase this phone. Confirm that you enabled it.',
+            ['collect_forensics'],
+        ))
+
+    for package in (android.get('notification_listeners') or [])[:20]:
+        package = str(package)
+        key = f'notificationlistener|{_norm(package)}|{_norm(package)}'
+        findings.append(_finding(
+            'android_notification_listener',
+            f'Notification access enabled: {package}',
+            'low' if key in known_autoruns else 'medium',
+            ('notification_listener', package),
+            {'package': package},
+            'Notification access can expose messages and one-time codes. Confirm that you enabled it.',
+            ['collect_forensics'],
+        ))
+
+    security = android.get('security') or {}
+    if isinstance(security, dict):
+        checks = [
+            ('adb_enabled', 'USB debugging (ADB) is enabled', 'medium',
+             'ADB allows a connected computer to control this phone. Disable it when not developing.'),
+            ('developer_options', 'Developer options are enabled', 'low',
+             'Developer options expand the attack surface. Disable them if you do not need them.'),
+            ('unknown_sources', 'Installation from unknown sources is allowed', 'medium',
+             'Sideloading bypasses store review. Keep it disabled unless installing a trusted app.'),
+            ('screen_lock', 'This Android device has no secure screen lock', 'medium',
+             'Without a PIN, password, pattern or biometric, anyone holding the phone can unlock it.'),
+        ]
+        for key, title, severity, details in checks:
+            value = security.get(key)
+            if value is True and key != 'screen_lock':
+                findings.append(_finding('android_setting', title, severity, (key,),
+                                         {key: True}, details, ['collect_forensics']))
+            elif value is False and key == 'screen_lock':
+                findings.append(_finding('android_setting', title, severity, (key,),
+                                         {key: False}, details, ['collect_forensics']))
+        try:
+            age = int(security.get('patch_age_days', -1))
+        except (TypeError, ValueError):
+            age = -1
+        if age > 365:
+            findings.append(_finding(
+                'android_patch',
+                'Android security patch is more than a year old',
+                'medium',
+                ('patch', str(security.get('patch_level') or 'unknown')),
+                {'patch_level': security.get('patch_level'), 'age_days': age},
+                'Install available system updates to receive security fixes.',
+                ['collect_forensics'],
+            ))
+        elif age > 180:
+            findings.append(_finding(
+                'android_patch',
+                'Android security patch is over six months old',
+                'low',
+                ('patch', str(security.get('patch_level') or 'unknown')),
+                {'patch_level': security.get('patch_level'), 'age_days': age},
+                'Install available system updates to receive security fixes.',
+                ['collect_forensics'],
+            ))
+
+    usage = android.get('usage') or {}
+    if isinstance(usage, dict) and usage.get('foreground_remote'):
+        package = str(usage.get('foreground') or '')
+        findings.append(_finding(
+            'android_remote_active',
+            f'Remote-access app in the foreground: {usage.get("foreground_label") or package}',
+            'high',
+            ('foreground_remote', package),
+            {'package': package, 'label': usage.get('foreground_label')},
+            'A remote-control app is currently in the foreground. Confirm that the session is yours.',
+            ['collect_forensics'],
+        ))
+    return findings
+
+
 def _parse_time(value, fallback):
     try:
         parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
@@ -293,6 +450,10 @@ def analyze(observation, counts, observations_seen, allowlist=()):
             'Defender detected malicious software. Follow its remediation guidance and preserve evidence before cleaning.',
             ['collect_forensics', 'quarantine_file'],
         ))
+
+    android = observation.get('android')
+    if isinstance(android, dict):
+        findings.extend(_android_findings(android, counts))
 
     novel_ratio = new_processes / max(len(processes), 1)
     if not learning and novel_ratio >= 0.2 and new_processes >= 5:

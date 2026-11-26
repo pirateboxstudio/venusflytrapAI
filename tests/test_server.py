@@ -169,6 +169,57 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(len(defenders), 1)
         self.assertEqual(defenders[0]['severity'], 'critical')
 
+    def test_android_platform_and_commands(self):
+        device = 'ANDROID-TEST'
+        obs = {
+            'hostname': 'Pixel 8', 'os': 'Android 14', 'platform': 'android',
+            'processes': [], 'connections': [], 'autoruns': [], 'logon_failures': [],
+            'defender_threats': [],
+            'android': {
+                'apps': [{'package': 'com.anydesk.anydeskandroid', 'label': 'AnyDesk'}],
+                'new_installs': [{'package': 'com.anydesk.anydeskandroid', 'label': 'AnyDesk',
+                                  'installer': 'sideloaded', 'first_install': 1,
+                                  'remote_access': True, 'sensitive_permissions': ['SYSTEM_ALERT_WINDOW']}],
+                'remote_access_apps': ['com.anydesk.anydeskandroid'],
+                'accessibility': ['com.anydesk.anydeskandroid/.Service'],
+                'device_admins': [], 'notification_listeners': [],
+                'security': {'adb_enabled': True, 'developer_options': False,
+                             'unknown_sources': True, 'screen_lock': True,
+                             'patch_age_days': 10, 'patch_level': '2026-01-01'},
+                'usage': {'available': True, 'foreground_remote': False},
+                'capabilities': ['collect_forensics', 'isolate_network', 'restore_network', 'lock_device'],
+            },
+        }
+        status, result = self.ingest(device, obs)
+        self.assertEqual(status, 200)
+        self.assertTrue(result['alerts'])
+        _, devices = self.request('GET', '/api/devices', token=DASHBOARD)
+        android = [d for d in devices if d['device'] == device][0]
+        self.assertEqual(android['platform'], 'android')
+        self.assertIn('isolate_network', android['capabilities'])
+        self.assertIn('lock_device', android['capabilities'])
+
+        status, command = self.request('POST', '/api/commands', {
+            'device': device, 'action': 'isolate_network', 'params': {'minutes': 15}}, DASHBOARD)
+        self.assertEqual(status, 201)
+        status, command2 = self.request('POST', '/api/commands', {
+            'device': device, 'action': 'lock_device', 'params': {}}, DASHBOARD)
+        self.assertEqual(status, 201)
+        _, delivered = self.ingest(device, obs)
+        actions = {c['action'] for c in delivered['commands']}
+        self.assertIn('isolate_network', actions)
+        self.assertIn('lock_device', actions)
+
+        for action, params in [('block_ip', {'ip': '8.8.8.8'}),
+                               ('kill_process', {'pid': 1234}),
+                               ('quarantine_file', {'path': 'C:\\bad.exe'})]:
+            self.assertEqual(self.request('POST', '/api/commands', {
+                'device': device, 'action': action, 'params': params}, DASHBOARD)[0], 400, action)
+
+        self.seed('WINDOWS-CMD', count=1)
+        self.assertEqual(self.request('POST', '/api/commands', {
+            'device': 'WINDOWS-CMD', 'action': 'isolate_network', 'params': {}}, DASHBOARD)[0], 400)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -3,6 +3,7 @@
 let token = sessionStorage.getItem('deviceWatchToken') || '';
 let refreshTimer = null;
 let refreshing = false;
+let deviceCache = {};
 
 const $ = (id) => document.getElementById(id);
 
@@ -46,6 +47,44 @@ function online(device) {
   return Date.now() - new Date(device.last_seen).getTime() < 120000;
 }
 
+function platformOf(value) {
+  return value && value.platform === 'android' ? 'android' : 'windows';
+}
+
+function capabilitiesOf(device) {
+  try {
+    const parsed = JSON.parse((device && device.capabilities) || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (error) {
+    return [];
+  }
+}
+
+function androidActions(device, actions) {
+  const caps = capabilitiesOf(device);
+  if (caps.includes('isolate_network')) {
+    const isolate = node('button', 'danger small', 'Isolate network');
+    isolate.addEventListener('click', () => {
+      if (!confirm('Block network traffic for all other apps on this phone for 15 minutes? Calls, messages over Wi-Fi and updates will stop. Device Watch keeps its own connection.')) return;
+      send(device.device, 'isolate_network', { minutes: 15 });
+    });
+    actions.append(isolate);
+  }
+  if (caps.includes('restore_network')) {
+    const restore = node('button', 'secondary small', 'Restore network');
+    restore.addEventListener('click', () => send(device.device, 'restore_network', {}));
+    actions.append(restore);
+  }
+  if (caps.includes('lock_device')) {
+    const lock = node('button', 'secondary small', 'Lock device');
+    lock.addEventListener('click', () => {
+      if (!confirm('Lock this Android device now?')) return;
+      send(device.device, 'lock_device', {});
+    });
+    actions.append(lock);
+  }
+}
+
 function renderDevices(devices) {
   const container = $('devices');
   container.replaceChildren();
@@ -57,6 +96,7 @@ function renderDevices(devices) {
     const card = node('article', 'device-card');
     const heading = node('div', 'device-head');
     heading.append(node('strong', '', device.hostname || device.device));
+    heading.append(node('span', `pill ${platformOf(device)}`, platformOf(device) === 'android' ? 'Android' : 'Windows'));
     heading.append(node('span', online(device) ? 'pill online' : 'pill offline',
       online(device) ? 'Online' : 'Offline'));
     card.append(heading);
@@ -75,6 +115,7 @@ function renderDevices(devices) {
     const evidence = node('button', 'secondary small', 'Collect evidence');
     evidence.addEventListener('click', () => send(device.device, 'collect_forensics', {}));
     actions.append(evidence);
+    if (platformOf(device) === 'android') androidActions(device, actions);
     card.append(actions);
     container.append(card);
   }
@@ -114,35 +155,42 @@ async function send(device, action, params) {
 function alertActions(alert) {
   const actions = node('div', 'actions');
   const evidence = alert.evidence || {};
+  const cached = deviceCache[alert.device] || {};
+  const device = { ...cached, device: alert.device, platform: alert.platform || cached.platform || 'windows' };
+  const platform = platformOf(device);
 
-  if (evidence.remote_ip) {
-    const block = node('button', 'danger small', 'Block address');
-    block.addEventListener('click', () => {
-      if (!confirm(`Block all traffic to and from ${evidence.remote_ip} for 60 minutes?`)) return;
-      send(alert.device, 'block_ip', { ip: evidence.remote_ip, minutes: 60 });
-    });
-    actions.append(block);
-  }
-  if (evidence.pid && ['suspicious_execution', 'remote_access_tool', 'masquerading_process', 'new_destination'].includes(alert.kind)) {
-    const stop = node('button', 'danger small', 'Stop process');
-    stop.addEventListener('click', () => {
-      if (!confirm(`Stop PID ${evidence.pid} (${evidence.name || evidence.process_name || 'unknown'})? Unsaved work in it will be lost.`)) return;
-      send(alert.device, 'kill_process', { pid: evidence.pid, name: evidence.name || evidence.process_name || '' });
-    });
-    actions.append(stop);
-  }
-  if (evidence.path) {
-    const quarantine = node('button', 'secondary small', 'Quarantine copy');
-    quarantine.addEventListener('click', () => send(alert.device, 'quarantine_file', { path: evidence.path }));
-    actions.append(quarantine);
-  }
-  if (alert.kind === 'new_autorun' && evidence.command) {
-    const copy = node('button', 'secondary small', 'Copy path');
-    copy.addEventListener('click', () => {
-      navigator.clipboard?.writeText(evidence.command);
-      toast('Path copied.');
-    });
-    actions.append(copy);
+  if (platform === 'android') {
+    androidActions(device, actions);
+  } else {
+    if (evidence.remote_ip) {
+      const block = node('button', 'danger small', 'Block address');
+      block.addEventListener('click', () => {
+        if (!confirm(`Block all traffic to and from ${evidence.remote_ip} for 60 minutes?`)) return;
+        send(alert.device, 'block_ip', { ip: evidence.remote_ip, minutes: 60 });
+      });
+      actions.append(block);
+    }
+    if (evidence.pid && ['suspicious_execution', 'remote_access_tool', 'masquerading_process', 'new_destination'].includes(alert.kind)) {
+      const stop = node('button', 'danger small', 'Stop process');
+      stop.addEventListener('click', () => {
+        if (!confirm(`Stop PID ${evidence.pid} (${evidence.name || evidence.process_name || 'unknown'})? Unsaved work in it will be lost.`)) return;
+        send(alert.device, 'kill_process', { pid: evidence.pid, name: evidence.name || evidence.process_name || '' });
+      });
+      actions.append(stop);
+    }
+    if (evidence.path) {
+      const quarantine = node('button', 'secondary small', 'Quarantine copy');
+      quarantine.addEventListener('click', () => send(alert.device, 'quarantine_file', { path: evidence.path }));
+      actions.append(quarantine);
+    }
+    if (alert.kind === 'new_autorun' && evidence.command) {
+      const copy = node('button', 'secondary small', 'Copy path');
+      copy.addEventListener('click', () => {
+        navigator.clipboard?.writeText(evidence.command);
+        toast('Path copied.');
+      });
+      actions.append(copy);
+    }
   }
   const forensics = node('button', 'secondary small', 'Collect evidence');
   forensics.addEventListener('click', () => send(alert.device, 'collect_forensics', {}));
@@ -186,7 +234,7 @@ function renderAlerts(alerts) {
     if (Number(alert.count) > 1) head.append(node('span', 'count', `×${alert.count}`));
     if (alert.status === 'acked') head.append(node('span', 'pill', 'Acknowledged'));
     card.append(head);
-    card.append(node('p', 'meta', `${alert.device} · last seen ${when(alert.last_seen)} · first seen ${when(alert.created)}`));
+    card.append(node('p', 'meta', `${alert.device} · ${platformOf({ platform: alert.platform })} · last seen ${when(alert.last_seen)} · first seen ${when(alert.created)}`));
     card.append(node('p', '', alert.details));
     card.append(renderEvidence(alert.evidence));
     card.append(alertActions(alert));
@@ -231,6 +279,7 @@ async function refresh() {
     $('stat-high').textContent = (summary.by_severity.critical || 0) + (summary.by_severity.high || 0);
     $('stat-learning').textContent = devices.filter((d) => (Number(d.observations) || 0) < 20).length;
     $('server-time').textContent = `Server time ${new Date(summary.server_time).toLocaleTimeString()}`;
+    deviceCache = Object.fromEntries(devices.map((device) => [device.device, device]));
     renderDevices(devices);
     renderAlerts(alerts);
     renderCommands(commands);
